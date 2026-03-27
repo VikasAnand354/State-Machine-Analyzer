@@ -1,102 +1,210 @@
 ---
 name: state-machine-analyzer
+version: 2.0.0
 description: >
   Analyze code and systems as state machines to find concurrency bugs, race conditions,
-  deadlocks, state leaks, and dangerous transitions. This skill has TWO activation modes:
+  deadlocks, state leaks, and dangerous transitions.
 
-  MODE 1 — AUTO-TRIGGER (Passive Sentinel): This skill activates AUTOMATICALLY whenever
-  code containing concurrency primitives is shared, uploaded, or discussed — even if the
-  user did NOT ask for a concurrency review. Scan for: threading/multiprocessing imports,
-  async/await with shared state, mutexes, locks, channels, goroutines, synchronized blocks,
-  atomic operations, database transactions with FOR UPDATE, message queue consumers, worker
-  pools, or distributed lock patterns. If detected, run a lightweight hazard scan silently
-  and respond using the graduated response model (see references/auto-trigger.md): Level 0
-  = silence (no hazards), Level 1 = shoulder tap (brief mention), Level 2 = flag (callout
-  block), Level 3 = full report (critical findings). IMPORTANT: Always read
-  references/auto-trigger.md before auto-triggering to follow the anti-annoyance rules.
+  NEW IN v2: This skill now runs REAL static analysis engines before LLM reasoning.
+  For Python files, it executes actual AST-based analyzers that produce findings with
+  real line numbers, real lock graphs with real cycle detection, and real test harnesses
+  with forced interleavings — not LLM-generated estimates.
 
-  MODE 2 — EXPLICIT INVOCATION: Triggered when the user explicitly mentions: "race condition",
-  "deadlock", "concurrency bug", "state machine", "state explosion", "model the states",
-  "check for race conditions", "state transitions", "thread safety", "async bugs", "locking
-  issues", "shared state", "TOCTOU", "priority inversion", "lock graph", or asks to
-  "visualize the states", "find state bugs", "is this thread-safe", "what happens if two
-  requests hit this at the same time", "fix the concurrency bugs". In this mode, run the
-  full analysis (Phases 1-5).
+  ARCHITECTURE:
+  - analyzers/lock_graph.py   → Real directed lock graph + DFS cycle detection (H2/H12)
+  - analyzers/race_detector.py → Real AST parse + lock context tracking (H3)
+  - analyzers/harness_gen.py  → Parameterized deterministic test harness generator
+  - analyzers/analyze.py      → Orchestrator: runs all above, outputs unified JSON.
+                               Merging with LLM reasoning happens at the skill workflow
+                               level (Phases 1–5 below), not inside analyze.py itself.
 
-  AUTO-TRIGGER IS THE DEFAULT. If the user shares code with threads, locks, async, or
-  distributed patterns, this skill should activate even if they asked something unrelated
-  like "refactor this" or "add a feature to this". The concurrency review happens in
-  addition to whatever they asked for. Read references/auto-trigger.md for graduated
-  response rules so you don't overwhelm the user.
+  HOW IT WORKS:
+  1. Claude Code executes the static analyzers as subprocess calls
+  2. Analyzers output JSON with real findings (line numbers, variable names, cycle paths)
+  3. Claude Code collects that JSON and uses it as ground truth
+  4. LLM reasoning phase handles hazards the static analyzers cannot compute
+     (H1 TOCTOU semantics, H4 missing error states, H6 state explosion, H7 stale cache,
+      H8 non-atomic composites, H9 livelock, H10 zombie states, H11 priority inversion)
+  5. Combined report separates statically-proven findings from LLM-reasoned findings
+
+  This is the honest hybrid: real computation where computation is possible,
+  structured LLM reasoning where it is not.
+
+  MODE 1 — AUTO-TRIGGER (Passive Sentinel): Activates automatically when code with
+  concurrency primitives is shared. For Python: runs static analyzers first.
+  Read references/auto-trigger.md for graduated response rules.
+
+  MODE 2 — EXPLICIT INVOCATION: Full 5-phase pipeline including static analysis.
 ---
 
-# State Machine Analyzer
+# State Machine Analyzer v2
 
-A Turing-inspired skill that models programs as state machines and identifies
-dangerous state transitions — race conditions, deadlocks, resource leaks,
-phantom states, priority inversion, and state explosion risks.
-
-## Core Philosophy
+A Turing-inspired skill that models programs as formal state machines and identifies
+dangerous state transitions — using **real static analysis engines** for what can be
+computed, and structured LLM reasoning for what cannot.
 
 > "A Turing machine is defined by its states and transitions.
 > So is every bug in your concurrent system."
 
-This skill treats code not as text but as a **formal state system**. The goal
-is not just to find syntax errors, but to reason about what states the program
-can reach, which transitions are unguarded, and where the state space becomes
-dangerous.
+---
 
-## Dual-Mode Operation
+## What Changed in v2
 
-This skill operates in two modes:
+| Claim in v1 | Reality in v1 | Reality in v2 |
+|---|---|---|
+| "Lock graph cycle detection" | LLM pattern matching | Real AST parse + DFS on directed graph |
+| "Deterministic test harnesses" | LLM-generated test code | Parameterized templates with forced interleavings |
+| "Confidence scores" | LLM uncertainty estimate | Backed by real evidence (line numbers, graph edges) |
+| "Extracts the state model" | LLM reasoning | LLM reasoning (honest — no AST for this) |
+| "Activates automatically" | LLM follows instruction | LLM follows instruction (honest — no runtime hook) |
 
-**Passive Sentinel (Auto-Trigger):** Activates automatically when code with
-concurrency primitives is detected. Runs a lightweight scan and responds with
-graduated severity — from silence (no issues) to a shoulder tap (minor concern)
-to a full report (critical hazard). **Read `references/auto-trigger.md` before
-auto-triggering** — it contains the signal detection catalog, graduated response
-levels, scan depth rules, and anti-annoyance rules.
+The static analyzers are real Python programs that run via `bash` tool.
+The LLM reasoning phases are clearly labeled as such.
 
-**Full Analysis (Explicit Invocation):** When the developer explicitly asks
-for concurrency review, run the complete Phase 1-5 pipeline below.
+---
 
-## Reference Files
+## Architecture
 
-- `references/auto-trigger.md` — Signal detection catalog, graduated response
-  model, anti-annoyance rules, configuration hooks. **READ THIS FIRST when
-  auto-triggering.**
-- `references/harness-templates.md` — Detailed test harness templates per
-  hazard type. Referenced from Phase 4.
+```
+User shares code
+      │
+      ▼
+[Claude Code detects concurrency signals]
+      │
+      ├── Python file? ──► Run static analyzers via bash:
+      │                    • lock_graph.py    → real lock graph + cycle detection
+      │                    • race_detector.py → real AST + lock context tracking
+      │                    • Results: JSON with line numbers, variable names, edges
+      │
+      └── Any language ──► LLM reasoning phase:
+                           • H1 TOCTOU (semantic understanding required)
+                           • H4 Missing error states
+                           • H6 State explosion
+                           • H7 Stale cache / cache incoherence
+                           • H8 Non-atomic composite transitions
+                           • H9 Livelock / spin
+                           • H10 Zombie states / resource leaks
+                           • H11 Priority inversion
+                     │
+                     ▼
+           Merge: static findings + LLM findings
+           Label each by source: "Static Analysis" vs "LLM Reasoning"
+                     │
+                     ▼
+           Generate harnesses for high-confidence findings
+           (static findings → parameterized templates,
+            LLM findings → template-based with noted limitations)
+```
+
+---
+
+## Running the Static Analyzers
+
+### When a Python file is shared, Claude Code MUST run these first:
+
+```bash
+# Full analysis with harness generation
+python analyzers/analyze.py <file.py> --harness
+
+# Lock graph only (H2/H12)
+python analyzers/lock_graph.py <file.py> --json
+
+# Race condition only (H3)
+python analyzers/race_detector.py <file.py> --json
+
+# Generate a specific harness
+python analyzers/harness_gen.py --hazard H2 --lock-a mutex_a --lock-b mutex_b
+python analyzers/harness_gen.py --hazard H3 --var counter --n-threads 10
+```
+
+### Reading the JSON output
+
+The orchestrator (`analyze.py`) outputs:
+```json
+{
+  "summary": {
+    "total_hazards": 3,
+    "critical": 2,
+    "high_confidence": 2,
+    "lock_cycles_detected": 1,
+    "unguarded_mutations": 2,
+    "static_analysis_method": "Python AST (ast module) + directed graph DFS"
+  },
+  "static_analysis": {
+    "static_analysis_method": "Python AST (ast module) + directed graph DFS",
+    "lock_graph": {
+      "locks_found": ["lock_a", "lock_b"],
+      "cycles": 1,
+      "edges": 2
+    },
+    "race_detector": {
+      "concurrency_signals": ["threading"],
+      "mutations_total": 2,
+      "mutations_unguarded": 2
+    }
+  },
+  "hazards": [
+    {
+      "hazard_id": "H12",
+      "hazard_name": "Lock Graph Cycle (Deadlock)",
+      "severity": "CRITICAL",
+      "source": "lock_graph.py (Python AST + DFS)",
+      "analysis_method": "Python ast module → directed lock graph → DFS cycle detection",
+      "cycle": ["lock_a", "lock_b", "lock_a"],
+      "evidence": [
+        {"function": "thread_a", "holds": "lock_a", "line_held": 15, "acquires": "lock_b", "line_acquired": 18},
+        {"function": "thread_b", "holds": "lock_b", "line_held": 25, "acquires": "lock_a", "line_acquired": 28}
+      ],
+      "confidence_score": 0.90,
+      "confidence_tier": "HIGH"
+    }
+  ]
+}
+```
+
+Use this JSON as ground truth. Do not re-reason about findings the static
+analyzer has already confirmed with line numbers. Present them as proven.
 
 ---
 
 ## Workflow
 
-### Phase 1: Extract the State Model
+### Phase 0: Static Analysis (Python only, run FIRST)
 
-Read the code (or system description) and identify:
+Before any LLM reasoning, execute the static analyzers and collect their output:
+
+```bash
+python analyzers/analyze.py <file.py> --json
+```
+
+Parse the JSON. For each hazard in the output:
+- Mark it as `[STATIC ANALYSIS — PROVEN]` in the report
+- Use the actual line numbers and variable names from the JSON
+- Do not add uncertainty to findings with confidence >= 0.85 — they are directly evidenced
+
+For `.go` files, run the Go analyzer instead:
+```bash
+python analyzers/analyze.py <file.go> --json
+```
+The Go analyzer (go_analyzer.go) supports H3, H10, H12, and WaitGroup mismatch detection.
+Binary must be pre-built: `cd analyzers && go build -o go_analyzer go_analyzer.go`.
+
+For all other languages, skip Phase 0 and proceed to Phase 1 (LLM reasoning).
+Note in the report: "Static analysis not yet available for [language]. LLM reasoning only."
+
+### Phase 1: Extract the State Model (LLM Reasoning)
+
+Read the code and identify:
 
 1. **States** — The distinct conditions the system can be in.
-   - For a UI: idle, loading, error, success, stale
-   - For a server: accepting, processing, waiting_on_db, responding, draining
-   - For a lock: unlocked, locked_by_A, locked_by_B, contended
-   - For a database row: created, updated, soft_deleted, hard_deleted
-
-2. **Transitions** — What causes state changes.
-   - Function calls, API requests, user events, timers, signals
-   - Pay special attention to **implicit transitions** (timeouts, GC, OOM kills)
-
+2. **Transitions** — What causes state changes (function calls, API requests, timers, signals).
+   Pay special attention to **implicit transitions** (timeouts, GC, OOM kills).
 3. **Shared Resources** — Anything touched by more than one actor.
-   - Global variables, database rows, files, caches, message queues
-   - Identify the **granularity of access control** (row-level lock? table lock? no lock?)
+4. **Actors** — Threads, goroutines, async tasks, microservices, cron jobs.
 
-4. **Actors** — Who/what can trigger transitions.
-   - Threads, goroutines, async tasks, microservices, users, cron jobs
-
-Output a structured model:
-
+Output:
 ```
-STATES: [list of states with brief descriptions]
+STATES: [list]
 TRANSITIONS: [from_state -> to_state : trigger / guard]
 SHARED RESOURCES: [resource : accessed_by : protection_mechanism]
 ACTORS: [list of concurrent actors]
@@ -104,492 +212,201 @@ ACTORS: [list of concurrent actors]
 
 ### Phase 2: Hazard Analysis
 
-Apply these hazard patterns against the extracted model. For each hazard found,
-record: the pattern name, the specific states/transitions involved, severity
-(critical / warning / info), a concrete scenario showing how it triggers,
-and a confidence score (see Phase 2b).
+#### Statically-computed hazards (Python only — from Phase 0 JSON):
 
-#### Hazard Catalog
+**H3 — Unguarded Shared Mutation** — direct AST evidence, confidence 0.85
+**H12 — Lock Graph Cycle** — real cycle detection, confidence 0.90
 
-**H1 — TOCTOU (Time-of-Check-to-Time-of-Use)**
-- Pattern: State is checked in one step, acted on in a later step, with no
-  atomicity guarantee between them.
-- Example: `if file_exists(f): open(f)` — file can be deleted between check and open.
-- Look for: if-then-act patterns on shared resources without locks or atomic ops.
-- Severity: CRITICAL when it involves security (auth checks), WARNING otherwise.
+Present these as confirmed findings with line numbers. Skip re-analysis.
 
-**H2 — Lock Ordering Violation (Deadlock Risk)**
-- Pattern: Two or more actors acquire the same set of locks in different orders.
-- Example: Thread A locks(X) then locks(Y); Thread B locks(Y) then locks(X).
-- Look for: Nested lock acquisitions, especially across function boundaries.
-- Severity: CRITICAL — deadlocks halt the system.
+#### LLM-reasoned hazards (all languages):
 
-**H3 — Unguarded Shared Mutation**
-- Pattern: A shared resource is read or written without synchronization.
-- Example: Two goroutines incrementing a counter without a mutex.
-- Look for: Any shared resource in the model whose protection_mechanism is "none".
-- Severity: CRITICAL for writes, WARNING for reads (stale reads may be acceptable).
+**H1 — TOCTOU** — Check-then-act without atomicity. Look for `if exists: use`.
+**H2 — Lock Ordering** — Two actors acquiring same locks in different orders.
+(If Python: static analyzer already handled H12; use H2 for cross-function analysis
+that the AST walker may have missed.)
+**H4 — Missing Error/Terminal States** — External dependencies with no failure edge.
+**H5 — Phantom States** — Enum variants unreachable or unhandled.
+**H6 — State Explosion** — M^N combined states in distributed systems.
+**H7 — Stale Cache** — Cached state with no TTL or invalidation.
+**H8 — Non-Atomic Composite Transitions** — Multi-step operations without transactions.
+**H9 — Livelock / Spin** — Retry loops without jitter.
+**H10 — Zombie State / Resource Leak** — State entered but never exited.
+**H11 — Priority Inversion** — High-priority actor blocked by low-priority lock holder.
 
-**H4 — Missing Error/Terminal States**
-- Pattern: The state machine has transitions that can fail, but no error state
-  is defined or reachable from that transition.
-- Example: HTTP request can timeout, but the state machine only handles success.
-- Look for: Transitions with external dependencies (network, disk, user input)
-  that lack a failure edge.
-- Severity: WARNING — leads to stuck states and resource leaks.
+For full hazard definitions see the original skill content below.
 
-**H5 — Phantom States (Unreachable or Unhandled)**
-- Pattern: A state exists in the code (e.g., an enum variant) but no transition
-  leads to it, OR a state is reachable but no code handles it.
-- Example: An `enum Status { Active, Suspended, Banned }` where `Banned` is
-  never set anywhere, or is set but never checked.
-- Look for: Enum variants / status fields with asymmetric read/write usage.
-- Severity: INFO if unreachable, WARNING if reachable but unhandled.
+#### Phase 2b: Confidence Scoring
 
-**H6 — State Explosion**
-- Pattern: N independent components each with M states produce M^N combined
-  states, making exhaustive reasoning impossible.
-- Example: 10 microservices each with 5 states = 9,765,625 combined states.
-- Look for: Multiple independent actors with their own state that interact.
-- Report: The combinatorial size AND suggest decomposition strategies
-  (e.g., "these 3 services can be analyzed independently").
-- Severity: WARNING — not a bug itself, but makes bugs invisible.
+Statically-proven findings: start at 0.85, adjust only for known language mitigations.
+LLM-reasoned findings: start at 0.5, adjust per factors in original skill.
 
-**H7 — Stale State / Cache Incoherence**
-- Pattern: A cached or local copy of state diverges from the source of truth
-  with no invalidation mechanism.
-- Example: A UI component reads user permissions on mount but never refreshes
-  them — user gets deactivated but UI still shows admin controls.
-- Look for: Any state that is copied/cached with TTL=infinity or no subscription
-  to changes.
-- Severity: WARNING, escalate to CRITICAL if it's a security boundary.
-
-**H8 — Non-Atomic Composite Transitions**
-- Pattern: A transition that should be atomic is actually composed of multiple
-  steps, any of which can fail independently.
-- Example: "Transfer money" = debit(A) + credit(B) — if credit(B) fails after
-  debit(A) succeeds, money vanishes.
-- Look for: Multi-step operations on shared state without transactions or
-  saga/compensation patterns.
-- Severity: CRITICAL for data integrity, WARNING for non-critical state.
-
-**H9 — Livelock / Spin**
-- Pattern: Two or more actors keep changing state in response to each other,
-  but no progress is made.
-- Example: Two threads both back off and retry on contention, but their retry
-  timers are synchronized, so they always collide.
-- Look for: Retry loops on shared resources without jitter/backoff.
-- Severity: WARNING.
-
-**H10 — Zombie State / Resource Leak**
-- Pattern: A state is entered but never exited, holding resources indefinitely.
-- Example: A connection is opened and moved to "active" state, but if the client
-  disconnects ungracefully, no transition to "closed" ever fires.
-- Look for: States that hold resources (connections, file handles, memory) with
-  no timeout or cleanup transition.
-- Severity: CRITICAL for production systems (memory leaks, connection exhaustion).
-
-**H11 — Priority Inversion**
-- Pattern: A high-priority actor is blocked waiting on a resource held by a
-  low-priority actor, while a medium-priority actor preempts the low-priority
-  one — causing the high-priority actor to wait longer than the medium one.
-- Classic example: Mars Pathfinder (1997). A high-priority bus task waited on a
-  mutex held by a low-priority meteorological task. Medium-priority tasks
-  preempted the met task, starving the bus task, triggering a watchdog reset.
-- Look for:
-  - Shared locks/mutexes between actors of different priorities
-  - Thread pools where critical-path tasks share a pool with background tasks
-  - Database connections where batch jobs hold locks needed by user-facing queries
-  - Message queues where high-priority consumers are behind low-priority messages
-  - Any system where "who runs next" and "who holds the resource" are governed
-    by different scheduling policies
-- Variants to check:
-  - **Unbounded priority inversion**: No protocol exists to boost the low-priority
-    holder — the high-priority actor can be blocked indefinitely.
-  - **Priority inheritance missing**: The language/OS supports priority inheritance
-    (e.g., `PTHREAD_PRIO_INHERIT`, RT mutexes in Linux) but the code uses
-    default mutexes that don't inherit.
-  - **Thread pool starvation as disguised inversion**: A fixed-size pool serves
-    both critical and background work. If background tasks fill the pool, critical
-    tasks queue behind them — functionally identical to priority inversion even
-    without explicit priorities.
-  - **Database-level inversion**: A long-running analytics query holds a row/table
-    lock that blocks a latency-sensitive user transaction, while mid-priority
-    cron jobs keep the DB scheduler busy.
-- Severity: CRITICAL when it affects real-time or latency-sensitive paths,
-  WARNING in batch/background systems.
-
-**H12 — Lock Graph Cycle (Deadlock via Graph Analysis)**
-- Pattern: Deadlock detection that goes beyond simple lock ordering (H2) by
-  constructing a **lock acquisition graph** (also called a wait-for graph) and
-  finding cycles. This catches deadlocks that ordering analysis misses —
-  particularly those involving dynamic lock sets, conditional lock paths, and
-  locks acquired across function call boundaries.
-- How it works:
-  1. Build a directed graph: nodes are locks/resources, edges are
-     "actor A holds lock X and is waiting for lock Y" → edge from X to Y.
-  2. Also build the **call-graph-aware lock set**: for each function, compute
-     which locks it holds at entry and which it acquires (including via callees).
-     This catches the common case where `function_a()` holds lock X and calls
-     `function_b()` which acquires lock Y — the nesting isn't visible locally.
-  3. A cycle in this graph = a potential deadlock.
-- What this catches that H2 misses:
-  - **Dynamic lock sets**: Locks chosen at runtime (e.g., locking `user[id]`
-    where id varies) — two actors locking `user[1]` then `user[2]` vs
-    `user[2]` then `user[1]`.
-  - **Conditional lock paths**: Lock Y is only acquired inside an `if` branch
-    while holding lock X — the cycle only exists on that branch.
-  - **Cross-function nesting**: Lock X held in `caller()`, lock Y acquired in
-    `callee()` — no single function shows both locks.
-  - **Reader-writer lock interactions**: Deadlocks between read-lock and
-    write-lock acquisitions on the same resource.
-  - **Try-lock failures leading to retry cycles**: Actor tries lock, fails,
-    retries in a pattern that creates a logical cycle.
-- Output: The lock graph itself (as a Mermaid diagram) with cycles highlighted,
-  plus the concrete call paths that create each cycle.
-- Severity: CRITICAL — any cycle is a potential deadlock.
-
-### Phase 2b: Confidence Scoring
-
-After identifying hazards, assign each a **confidence score** from 0.0 to 1.0
-that reflects how certain the analysis is that the hazard is real (not a false
-positive). This is critical for usability — a report full of low-confidence
-warnings wastes the developer's time.
-
-#### Confidence Factors
-
-Score each hazard by evaluating these factors. Each factor adjusts confidence
-up or down. Start at 0.5 (uncertain) and adjust:
-
-| Factor | Adjustment | Example |
-|---|---|---|
-| **Direct evidence in code** | +0.2 to +0.3 | Saw two threads write to same variable without lock |
-| **Inferred from structure** | +0.1 | Function signatures suggest sharing, but didn't see call site |
-| **Known protection exists but may be insufficient** | -0.1 | Mutex exists but scope unclear |
-| **Language/runtime prevents this class of bug** | -0.3 | Rust ownership prevents H3 (unless `unsafe`) |
-| **Pattern is common in this language/framework** | +0.1 | Go goroutine + shared map is a classic H3 |
-| **Code is in hot path / production critical** | +0.1 | Error handler vs. main transaction path |
-| **Only triggerable under high contention** | -0.1 | Race requires exact interleaving |
-| **Analysis based on description, not code** | -0.2 | User described system verbally |
-
-#### Confidence Tiers
-
-- **0.8–1.0 (HIGH)**: Near-certain. Direct evidence in code. Fix immediately.
-- **0.5–0.79 (MEDIUM)**: Likely real but depends on runtime conditions or code
-  not visible in the analysis. Investigate and confirm.
-- **0.2–0.49 (LOW)**: Possible but speculative. May be a false positive. Worth
-  noting but don't alarm the developer.
-- **0.0–0.19 (SPECULATIVE)**: Based on structural similarity only. Mention in
-  an appendix, not the main report.
-
-#### Display Format
-
-Add to each hazard entry:
-
-```
-**Confidence:** 0.75 (MEDIUM)
-**Rationale:** Direct evidence of unguarded write (+0.3), but a mutex exists
-in a nearby function that *might* cover this path (-0.1). Go map access
-pattern is a known hazard in this language (+0.1). Started at 0.5, adjusted
-to 0.75 after deducting for possible protection.
-```
-
-Only surface hazards with confidence >= 0.2 in the main report. Anything
-below 0.2 goes in an appendix section titled "Speculative / Low-Confidence
-Observations."
+**Source must be labeled in every finding:**
+- `[STATIC — line N]` for findings from static analyzers
+- `[LLM REASONING]` for findings from LLM phase
 
 ### Phase 3: Generate Report
 
-Produce three outputs:
-
 #### 3a. State Diagram (Mermaid)
 
-Generate a Mermaid `stateDiagram-v2` showing all states, transitions, and
-annotations for hazards. Use these conventions:
-
-- Normal states: default styling
-- Hazardous transitions: label with `⚠️ H1`, `⚠️ H2`, etc.
-- Missing error states: show as dashed lines to a `[missing_error_state]` node
-- Use `note` blocks for brief hazard descriptions
-
-Example:
-```mermaid
-stateDiagram-v2
-    [*] --> Idle
-    Idle --> Processing : request_received
-    Processing --> Responding : query_complete
-    Processing --> Error : query_failed
-    Responding --> Idle : response_sent
-    Error --> Idle : error_handled
-    Processing --> Processing : ⚠️ H3 unguarded counter++
-    note right of Processing : Shared counter modified\nwithout mutex
-```
+Generate `stateDiagram-v2` with hazard annotations.
 
 #### 3b. Hazard Report
 
-For each hazard found, output:
-
 ```
 ## [SEVERITY] H[N] — [Hazard Name]  |  Confidence: [score] ([tier])
-
-**Where:** [specific file/function/line or system component]
+**Source:** [STATIC ANALYSIS — line N] or [LLM REASONING]
+**Where:** [file/function/line]
 **States involved:** [from_state -> to_state]
-**Scenario:** [concrete step-by-step showing how the bug triggers]
-**Confidence rationale:** [1-2 sentences explaining the score]
-**Fix:** [specific recommendation — see Phase 5 for full resolution]
-**Test harness:** [reference to Phase 4 harness, or "N/A — confidence too low"]
+**Scenario:** [concrete step-by-step]
+**Confidence rationale:** [evidence basis]
+**Fix:** [recommendation]
+**Test harness:** [generated or reference]
 ```
 
 #### 3c. State Space Summary
 
 ```
 Total states identified: N
-Total transitions: M
-Shared resources: K
 Hazards found: X critical, Y warning, Z info
-  - HIGH confidence (>=0.8): [count]
-  - MEDIUM confidence (0.5-0.79): [count]
-  - LOW confidence (0.2-0.49): [count]
-  - SPECULATIVE (<0.2): [count, in appendix]
-State space size: [if multiple actors, compute combinatorial size]
-Decomposition possible: [yes/no — can subsystems be analyzed independently?]
-Lock graph cycles: [count, if H12 analysis was performed]
-Priority levels detected: [list, if H11 analysis was performed]
+  - Statically proven (HIGH confidence): [count] — from AST/graph analysis
+  - LLM-reasoned (MEDIUM confidence): [count] — from structured reasoning
+  - LOW confidence: [count]
+Static analyzers run: [yes/no, language]
+Lock graph cycles: [count from real graph traversal]
+Unguarded mutations: [count from real AST parse]
 ```
 
----
+### Phase 4: Test Harness Generation
 
-## Language-Specific Guidance
+For statically-confirmed hazards (H3, H12):
+```bash
+# Generate real deterministic harness
+python analyzers/harness_gen.py --hazard H3 --var [variable_name]
+python analyzers/harness_gen.py --hazard H2 --lock-a [lock1] --lock-b [lock2]
+```
 
-When analyzing code, apply language-specific knowledge:
+Run it via bash and show the output. Present the actual test file path.
 
-### Python
-- `asyncio`: Check for unawaited coroutines, missing locks on shared state
-  between tasks, `asyncio.gather` without error handling
-- `threading`: Check for GIL misconceptions (GIL doesn't protect compound ops)
-- `multiprocessing`: Check for shared state via `Value`/`Array` without locks
+For LLM-reasoned hazards: use templates from `references/harness-templates.md`.
+Label clearly: "This harness is template-based, not statically derived."
 
-### Go
-- Goroutines: Check for shared state without channels or mutexes
-- Channels: Check for unbuffered channel deadlocks, closed channel panics
-- `sync.WaitGroup`: Check for Add/Done mismatches
-- Context cancellation: Check for leaked goroutines when context is cancelled
+### Phase 5: Resolution
 
-### JavaScript/TypeScript
-- Event loop: Check for race conditions in async/await sequences
-- React: Check for stale closures over state, missing dependency arrays
-- Node.js: Check for callback-based code with shared mutable state
-
-### Java
-- `synchronized`: Check for lock ordering, monitor scope
-- `ConcurrentHashMap`: Check for compound check-then-act patterns
-- `volatile`: Check for visibility vs atomicity confusion
-- `ExecutorService`: Check for unhandled `Future` exceptions
-
-### Rust
-- Ownership model prevents many hazards — focus on `unsafe` blocks,
-  `Arc<Mutex<T>>` patterns, and async runtimes (tokio)
-- Check for deadlocks in `Mutex` nesting even though data races are prevented
-
-### Distributed Systems
-- Check for: split-brain, network partitions, eventual consistency violations
-- Check saga patterns for missing compensating transactions
-- Check distributed locks for fencing token usage
+Same three-tier structure as v1. After any fix:
+1. Re-run static analyzers: `python analyzers/analyze.py <file.py> --json`
+2. Confirm the hazard is gone from JSON output
+3. Re-run the generated harness — it should now pass
+4. Report: "H[N] resolved — confirmed by re-running static analysis. No new cycles detected."
 
 ---
 
-## When the Input Is a Description (Not Code)
+## Hazard Catalog (Full — for LLM Reasoning Phase)
 
-Sometimes the user will describe a system rather than provide code:
-"I have a service that reads from a queue and writes to a database..."
+### H1 — TOCTOU (Time-of-Check-to-Time-of-Use)
+Pattern: State checked in one step, acted on later, with no atomicity guarantee.
+Example: `if file_exists(f): open(f)` — file can be deleted between check and use.
+Severity: CRITICAL for security (auth checks), WARNING otherwise.
 
-In this case:
-1. Ask clarifying questions about actors, shared resources, and failure modes
-2. Build the state model from the description
-3. Run the same hazard analysis
-4. Caveat findings: "Based on the description, these are potential hazards —
-   the actual code may have protections not mentioned."
+### H2 — Lock Ordering Violation (Deadlock Risk)
+Pattern: Two actors acquire the same locks in different orders.
+**Note: For Python, prefer H12 via lock_graph.py — it catches cross-function cycles.**
+Severity: CRITICAL.
+
+### H3 — Unguarded Shared Mutation
+Pattern: Shared resource written without synchronization.
+**Note: For Python, use race_detector.py output. For other languages, LLM reasoning.**
+Severity: CRITICAL for writes, WARNING for reads.
+
+### H4 — Missing Error/Terminal States
+Pattern: Transitions with external dependencies have no failure edge.
+Severity: WARNING.
+
+### H5 — Phantom States (Unreachable or Unhandled)
+Pattern: Enum variants defined but never reached, or reached but never handled.
+Severity: INFO if unreachable, WARNING if reachable but unhandled.
+
+### H6 — State Explosion
+Pattern: N components × M states = M^N combined states.
+Report the combinatorial size. Suggest decomposition.
+Severity: WARNING.
+
+### H7 — Stale State / Cache Incoherence
+Pattern: Cached state with no TTL or invalidation mechanism.
+Severity: WARNING, CRITICAL at security boundaries.
+
+### H8 — Non-Atomic Composite Transitions
+Pattern: Multi-step operation with no transaction or compensation.
+Example: debit(A) + credit(B) — credit can fail after debit succeeds.
+Severity: CRITICAL for data integrity.
+
+### H9 — Livelock / Spin
+Pattern: Actors retrying in sync with no progress.
+Look for: retry loops without jitter/backoff.
+Severity: WARNING.
+
+### H10 — Zombie State / Resource Leak
+Pattern: State entered but never exited, holding resources indefinitely.
+Look for: connections, file handles, goroutines with no cleanup path.
+Severity: CRITICAL in production.
+
+### H11 — Priority Inversion
+Pattern: High-priority actor blocked by low-priority lock holder while
+medium-priority actors preempt the low-priority one.
+Classic: Mars Pathfinder (1997).
+Check: shared pools, mixed-priority thread pools, DB locks across priority levels.
+Severity: CRITICAL for real-time/latency-sensitive paths.
+
+### H12 — Lock Graph Cycle (Deadlock via Graph Analysis)
+Pattern: Directed lock acquisition graph has a cycle.
+**For Python: use lock_graph.py (real DFS). For Go: use go_analyzer. For other languages: LLM reasoning.**
+Catches cycles where no single function alone reveals the deadlock — each function
+contributes one direction of the lock ordering, and the cycle only appears when all
+functions' acquisition sequences are combined in the lock graph.
+**Limitation:** Does not perform call-chain (interprocedural) analysis. If function A holds
+lock X and *calls* function B which acquires lock Y (without A itself acquiring Y), this
+cycle will not be detected. Each function's acquisitions are analyzed in isolation.
+Use LLM reasoning (H2) to cover call-chain scenarios.
+Severity: CRITICAL.
 
 ---
 
-## Interaction with Other Tools
+## Language Support
 
-- **Mermaid diagrams**: Use the Figma `generate_diagram` tool if connected for
-  state diagrams, otherwise use the Visualizer
-- **Code execution**: If the user provides runnable code, consider writing a
-  small test harness that demonstrates the race condition / deadlock
-- **File output**: For large reports, write to a markdown file and present it
-
----
-
-## Example Trigger Phrases and Expected Behavior
-
-| User says / does | Mode | Skill action |
+| Language | Static Analysis | LLM Reasoning |
 |---|---|---|
-| Shares code with threads/locks/async (no explicit request) | Auto-trigger | Lightweight scan → graduated response (Level 0–3 per `references/auto-trigger.md`) |
-| "Is this thread-safe?" | Explicit | Full analysis: extract model, check H1-H12, report |
-| "Model the states in this service" | Explicit | Phase 1 only: extract and visualize the state model |
-| "What happens if two users hit this endpoint simultaneously?" | Explicit | Focused analysis on H1, H3, H8, H11 for that endpoint |
-| "Check this for deadlocks" | Explicit | Focused analysis on H2, H12 (lock graph), H9 |
-| "I keep getting stale data in my React app" | Explicit | Focused analysis on H7, stale closures, + fix proposals |
-| "Review this distributed system design" | Explicit | Full analysis with focus on H6, H8, H11, distributed patterns |
+| Python | ✅ lock_graph.py + race_detector.py | ✅ All hazards |
+| Go | ✅ go_analyzer (go/ast + go/parser + DFS) — build: `cd analyzers && go build -o go_analyzer go_analyzer.go` | ✅ All hazards |
+| JavaScript/TypeScript | ❌ (planned) | ✅ All hazards |
+| Java | ❌ (planned) | ✅ All hazards |
+| Rust | ❌ (planned — ownership model reduces scope) | ✅ unsafe blocks, Arc<Mutex> nesting |
+
+When static analysis is not available for a language, state this explicitly in
+the report header: "Static analysis not available for [language]. Using LLM
+structured reasoning. Findings are reasoned estimates, not statically proven."
 
 ---
 
-## Phase 4: Test Harness Generation
+## Honesty Rules
 
-For each hazard found with confidence >= 0.5, generate a **minimal reproducer**
-— a self-contained test that demonstrates the bug triggers under the right
-conditions. The goal is to make the hazard *visible and believable* to the
-developer, not just theoretical.
+These rules prevent the skill from overclaiming.
 
-**Read `references/harness-templates.md` for detailed templates per hazard type.**
-
-Key principles:
-- **Minimal** (< 50 lines), **deterministic** (forced interleavings, not "run
-  1000 times and hope"), **asserting on the broken invariant** (not just "didn't
-  crash"), and **annotated** with the exact sequence of events.
-- Templates exist for: H1 (TOCTOU), H2/H12 (deadlock), H3 (unguarded mutation),
-  H4 (missing error state), H7 (stale cache), H8 (non-atomic composite),
-  H10 (zombie/resource leak), and H11 (priority inversion).
-
-### Harness Output Format
-
-For each hazard, produce:
-
-```
-### Test Harness: H[N] — [Hazard Name]
-**File:** test_h[n]_[short_description].[ext]
-**Confidence that this reproduces the bug:** [score]
-**Expected behavior (without fix):** [what the test shows]
-**Expected behavior (with fix):** [what the test should show after fix]
-**How to run:** [single command]
-```
+1. **Never call LLM output "static analysis."** Label findings by source.
+2. **Never call a template harness "deterministic" unless it uses barriers.**
+   The generated harnesses from harness_gen.py use barriers. Template harnesses
+   from references/harness-templates.md are labeled "template-based."
+3. **Never say a hazard is "confirmed" unless it came from the static analyzer.**
+   LLM-reasoned findings are "potential" or "likely" until verified.
+4. **Always state when static analysis is not available for a language.**
+5. **Confidence scores for LLM findings are estimates.** Say so.
 
 ---
 
-## Phase 5: Resolution
+## Reference Files
 
-After analysis and testing, the skill should **propose fixes** for each hazard.
-The resolution strategy depends on how unambiguous the fix is.
-
-### Resolution Philosophy
-
-Turing would remind us: **the fix depends on the system's intended semantics,
-not just its structure.** An unguarded shared variable could be fixed by adding
-a mutex, switching to a channel, using an atomic, making the data immutable,
-or redesigning the architecture. These have different performance, complexity,
-and correctness trade-offs.
-
-Therefore, resolution operates in three tiers:
-
-### Tier 1 — Auto-Apply (Safe, Unambiguous Fixes)
-
-These fixes can be applied directly to the code without asking. They are
-structurally correct and carry no trade-off risk.
-
-| Hazard | Auto-fix |
-|---|---|
-| H4 (Missing error state) | Add error state + transition stub with TODO comment |
-| H5 (Phantom state, unreachable variant) | Add compiler warning / lint annotation |
-| H10 (Zombie state, missing cleanup) | Add timeout/finalizer with configurable duration |
-
-**Rules for auto-apply:**
-- The fix must not change the program's behavior on the happy path
-- The fix must be additive (adding code, not restructuring)
-- The fix must include a `// FIXME(state-analyzer): ...` comment explaining why
-- After applying, re-run Phase 2 to verify the hazard is resolved and no new
-  hazards were introduced
-
-### Tier 2 — Propose with Ranked Alternatives
-
-For hazards where multiple valid fixes exist, present options ranked by
-trade-off profile. Let the developer choose.
-
-Format:
-
-```
-## Fix Options for H[N] — [Hazard Name]
-
-### Option A: [Name] — [1-line summary]
-**Trade-offs:** [performance | complexity | correctness | scope of change]
-**Code change:** [diff or description]
-**Confidence this resolves it:** [score]
-**New risks introduced:** [any new hazards this might create]
-
-### Option B: [Name] — [1-line summary]
-...
-
-**Recommendation:** Option [X] because [reason based on the specific codebase
-context — e.g., "this codebase already uses channels for other coordination,
-so a channel-based fix is idiomatic here"]
-```
-
-Hazards that use Tier 2:
-
-| Hazard | Why multiple fixes exist |
-|---|---|
-| H1 (TOCTOU) | Atomic CAS vs lock vs redesign to eliminate the check |
-| H2 / H12 (Deadlock) | Enforce ordering vs coarsen locks vs lock-free redesign |
-| H3 (Unguarded mutation) | Mutex vs atomic vs immutable copy vs channel |
-| H6 (State explosion) | Decompose vs add abstraction layer vs accept + document |
-| H7 (Stale cache) | TTL vs subscription vs invalidation vs accept staleness |
-| H8 (Non-atomic composite) | Database transaction vs saga vs idempotent retry |
-| H9 (Livelock) | Jitter/backoff vs token-based arbitration vs queue |
-| H11 (Priority inversion) | Priority inheritance vs priority ceiling vs separate pools |
-
-### Tier 3 — Architectural Recommendation (Cannot Auto-Fix)
-
-Some hazards reveal a design problem, not a code problem. These get a written
-recommendation, not a code patch.
-
-Examples:
-- H6 with state space > 10^6 → "Consider event sourcing or CQRS to decompose
-  this into independently analyzable subsystems"
-- H11 across microservices → "Introduce a priority queue at the API gateway
-  layer rather than fixing at the service level"
-- Multiple H8s in the same flow → "This flow needs a saga orchestrator; patching
-  individual steps will create new H8s elsewhere"
-
-### Resolution Verification Loop
-
-After any fix is applied (Tier 1 auto or Tier 2 developer-chosen):
-
-1. Re-run Phase 1 (extract state model) on the modified code
-2. Re-run Phase 2 (hazard analysis) — confirm the original hazard is gone
-3. Check for **new hazards introduced by the fix** (common! adding a mutex can
-   create H2 if another mutex already exists in the path)
-4. Re-run the test harness from Phase 4 — it should now pass
-5. Report: "H[N] resolved. No new hazards introduced." or "H[N] resolved, but
-   new H[M] introduced — see below."
-
-### Resolution Output Format
-
-```
-## Resolution Summary
-
-| Hazard | Tier | Action | Status |
-|---|---|---|---|
-| H3 — Unguarded counter | Tier 2 | Applied Option A (mutex) | ✅ Resolved, no new hazards |
-| H4 — Missing timeout error | Tier 1 | Auto-applied error state | ✅ Resolved |
-| H2 — Lock ordering in auth flow | Tier 2 | Proposed 3 options, awaiting choice | ⏳ Pending |
-| H6 — 10^8 state space | Tier 3 | Architectural recommendation issued | 📋 Advisory |
-```
-
----
-
-## Example Trigger Phrases and Expected Behavior (Updated)
-
-| User says / does | Mode | Skill action |
-|---|---|---|
-| Shares code with threads/locks/async (no explicit request) | Auto-trigger | Lightweight scan → graduated response (Level 0–3 per `references/auto-trigger.md`) |
-| "Is this thread-safe?" | Explicit | Full analysis (Phases 1–3, H1–H12), harnesses for high-confidence hazards |
-| "Fix the concurrency bugs in this file" | Explicit | Full analysis + Phase 5 resolution (Tier 1 auto-apply, Tier 2 proposals) |
-| "Model the states in this service" | Explicit | Phase 1 only: extract and visualize the state model |
-| "What happens if two users hit this endpoint simultaneously?" | Explicit | Focused analysis on H1, H3, H8, H11 for that endpoint |
-| "Check this for deadlocks" | Explicit | Focused analysis on H2, H12 (lock graph), H9 |
-| "I keep getting stale data in my React app" | Explicit | Focused analysis on H7, stale closures, + fix proposals |
-| "Review this distributed system design" | Explicit | Full analysis with focus on H6, H8, H11, distributed patterns |
-| "Generate tests for the race conditions you found" | Explicit | Phase 4 only: harnesses for previously identified hazards |
-| "How confident are you about these findings?" | Explicit | Re-display Phase 2b confidence scores with rationale |
-| "Apply the fixes" | Explicit | Phase 5 Tier 1 auto-apply + Tier 2 proposals for the rest |
+- `references/auto-trigger.md` — Signal detection, graduated response, anti-annoyance rules
+- `references/harness-templates.md` — Template harnesses for all hazard types
+- `analyzers/lock_graph.py` — Real lock graph cycle detector (Python)
+- `analyzers/race_detector.py` — Real unguarded mutation detector (Python)
+- `analyzers/harness_gen.py` — Deterministic harness generator
+- `analyzers/analyze.py` — Orchestrator

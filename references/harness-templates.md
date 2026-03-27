@@ -400,7 +400,8 @@ from unittest.mock import patch
 import pytest
 
 def test_h4_missing_error_state():
-    from race_condition import fetch_data
+    # ↓ Replace with your actual module and function
+    from your_module import your_fetch_function as fetch_data
 
     with patch('urllib.request.urlopen', side_effect=Exception("network down")):
         result = fetch_data("http://example.com")
@@ -508,9 +509,10 @@ def test_h8_non_atomic_transfer():
     def credit_that_raises(account, amount):
         raise RuntimeError("network failure mid-transfer")
 
-    with patch('__main__.credit', side_effect=credit_that_raises):
+    # ↓ Replace with your actual module path and transfer function
+    with patch('your_module.credit', side_effect=credit_that_raises):
         try:
-            transfer_money_broken('alice', 'bob', 200)
+            transfer_money_broken('alice', 'bob', 200)  # ← replace with your function
         except RuntimeError:
             pass
 

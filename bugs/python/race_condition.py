@@ -82,7 +82,7 @@ class FakeConnection:
 
     def close(self):
         self.open = False
-        print(f"[H10] Connection to {host} CLOSED")
+        print(f"[H10] Connection to {self.host} CLOSED")
 
 def fetch_user(user_id: int):
     conn = FakeConnection("db.prod")
